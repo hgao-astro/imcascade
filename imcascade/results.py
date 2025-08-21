@@ -330,17 +330,15 @@ class ImcascadeResults():
             q_use = np.copy(self.q)
 
         final_var = (self.sig**2 + self.psf_sig[:,None]**2).ravel()
-
-        final_q = np.sqrt( (self.sig[:,None]**2 * q_use*q_use+ self.psf_sig[:,None,None]**2) )
-        final_q = np.moveaxis(final_q, -1,0)
-        final_q = np.moveaxis(final_q, 2,1)
-        final_q = final_q.reshape(self.weights.shape[0], self.weights.shape[1]*len(self.psf_a), order = 'F') / np.sqrt(final_var)
-
-
-        final_a = self.weights*self.psf_a[:,np.newaxis,np.newaxis]
-        final_a = np.moveaxis(final_a,0,-1)
-
-        final_a = final_a.reshape(self.weights.shape[0], self.weights.shape[1]*len(self.psf_a), order = 'F')
+        final_q = np.sqrt( (self.sig**2*q_use*q_use + self.psf_sig[:,None]**2).ravel() / final_var )
+        
+        # Handle both 1D and 2D weights
+        if self.weights.ndim == 1:
+            final_a = (self.weights[None,:] * self.psf_a[:,None]).ravel()
+        else:
+            final_a = (self.weights[None,:,:] * self.psf_a[:,None,None])
+            final_a = np.moveaxis(final_a,0,-1)
+            final_a = final_a.reshape(self.weights.shape[0], self.weights.shape[1]*len(self.psf_a), order = 'F')
 
         prof_all = final_a/(2*np.pi*final_q*final_var) * np.exp(-r[:,np.newaxis,np.newaxis]**2/ (2*final_var))
         prof_all = prof_all.squeeze()
@@ -424,17 +422,15 @@ class ImcascadeResults():
             q_use = np.copy(self.q)
 
         final_var = (self.sig**2 + self.psf_sig[:,None]**2).ravel()
-
-        final_q = np.sqrt( (self.sig[:,None]**2 * q_use*q_use+ self.psf_sig[:,None,None]**2) )
-        final_q = np.moveaxis(final_q, -1,0)
-        final_q = np.moveaxis(final_q, 2,1)
-        final_q = final_q.reshape(self.weights.shape[0], self.weights.shape[1]*len(self.psf_a), order = 'F') / np.sqrt(final_var)
-
-
-        final_a = self.weights*self.psf_a[:,np.newaxis,np.newaxis]
-        final_a = np.moveaxis(final_a,0,-1)
-
-        final_a = final_a.reshape(self.weights.shape[0], self.weights.shape[1]*len(self.psf_a), order = 'F')
+        final_q = np.sqrt( (self.sig**2*q_use*q_use + self.psf_sig[:,None]**2).ravel() / final_var )
+        
+        # Handle both 1D and 2D weights
+        if self.weights.ndim == 1:
+            final_a = (self.weights[None,:] * self.psf_a[:,None]).ravel()
+        else:
+            final_a = (self.weights[None,:,:] * self.psf_a[:,None,None])
+            final_a = np.moveaxis(final_a,0,-1)
+            final_a = final_a.reshape(self.weights.shape[0], self.weights.shape[1]*len(self.psf_a), order = 'F')
 
         cog_all = final_a*(1 - np.exp(-r[:,np.newaxis,np.newaxis]**2/ (2*final_var) ) )
         cog_all = cog_all.squeeze()
