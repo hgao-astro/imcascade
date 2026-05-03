@@ -23,7 +23,7 @@ log2pi = np.log(2.*np.pi)
 
 def initialize_fitter(im, psf, mask = None, err = None, x0 = None,y0 = None, re = None, flux = None,
  psf_oversamp = 1, sky_model = True, log_file = None, readnoise = None, gain = None, exp_time = None, num_components = None,
- component_widths = None, log_weight_scale = True):
+ component_widths = None, log_weight_scale = True, q_mode = 'shared', q_smooth_width = None):
     """Function used to help Initialize Fitter instance from simple inputs
 
     Parameters
@@ -60,6 +60,13 @@ def initialize_fitter(im, psf, mask = None, err = None, x0 = None,y0 = None, re 
         used to calculate the errors and therefore pixel weights. Only used if
         ``err = None``. If these parameters are also None, then will estimate
         pixel errors using sep rms map.
+    q_mode: str, optional
+        Axis-ratio parameterization to use. ``'shared'`` keeps one global q for
+        all Gaussians; ``'free'`` fits one q per Gaussian; ``'smooth'`` fits a
+        monotonic logistic transition in ``q(log sigma)`` with a shared PA.
+    q_smooth_width: float or None, optional
+        Width of the logistic transition in ``log10(sig)`` for ``q_mode='smooth'``.
+        If None, a default based on the Gaussian spacing is used.
 
     Returns
     -------
@@ -176,7 +183,9 @@ def initialize_fitter(im, psf, mask = None, err = None, x0 = None,y0 = None, re 
         pix_weights = 1./bkg.rms()**2
 
     #Initalize Fitter
-    return Fitter(im_data,sig_use, psf_sig,psf_a, weight = pix_weights, mask = mask, init_dict = init_dict, sky_model = sky_model, log_file = log_file,log_weight_scale = log_weight_scale)
+    return Fitter(im_data,sig_use, psf_sig,psf_a, weight = pix_weights, mask = mask, init_dict = init_dict,
+      sky_model = sky_model, log_file = log_file,log_weight_scale = log_weight_scale,
+      q_mode = q_mode, q_smooth_width = q_smooth_width)
 
 
 def fitter_from_ASDF(file_name, init_dict= {}, bounds_dict = {}):
@@ -199,11 +208,14 @@ def fitter_from_ASDF(file_name, init_dict= {}, bounds_dict = {}):
         to Fitter instance.
 
 """
-    af = asdf.open(file_name,copy_arrays=True)
+    try:
+        af = asdf.open(file_name,copy_arrays=True)
+    except TypeError:
+        af = asdf.open(file_name)
     dict = af.tree.copy()
 
     keys_for_func = ['weight','mask','sky_model','render_mode','log_weight_scale',
-    'verbose', 'log_file','psf_shape']
+    'verbose', 'log_file','psf_shape', 'q_mode', 'q_smooth_width']
     kwargs = {}
     for key in dict:
         if key in keys_for_func:
@@ -211,9 +223,11 @@ def fitter_from_ASDF(file_name, init_dict= {}, bounds_dict = {}):
 
     img = np.copy(dict.pop('img'))
     sig = dict.pop('sig')
-    psf_sig = dict.pop('psf_sig')
-    psf_a = dict.pop('psf_a')
+    psf_sig = dict.pop('psf_sig', None)
+    psf_a = dict.pop('psf_a', None)
     inst = Fitter(img,sig,psf_sig,psf_a,init_dict = init_dict, bounds_dict = bounds_dict, **kwargs)
+    for key, val in dict.items():
+        setattr(inst, key, val)
     return inst
 
 class Fitter(MultiGaussModel):
@@ -270,10 +284,18 @@ class Fitter(MultiGaussModel):
     bounds_dict: dict, Optional
         Dictionary specifying boundss for least_squares fitting and priors. The code
         is desigined to make 'intelligent' guesses if none are provided
+    q_mode: str, optional
+        Axis-ratio parameterization to use. ``'shared'`` keeps one global q for
+        all Gaussians; ``'free'`` fits one q per Gaussian; ``'smooth'`` fits a
+        logistic transition in ``q(log sigma)``. All non-shared modes keep a
+        shared PA.
+    q_smooth_width: float or None, optional
+        Width of the logistic transition in ``log10(sig)`` for
+        ``q_mode='smooth'``.
 """
     def __init__(self, img, sig, psf_sig, psf_a, weight = None, mask = None,\
       sky_model = True,sky_type = 'tilted-plane', render_mode = 'hybrid', log_weight_scale = True, verbose = True,
-      psf_shape = None,init_dict = {}, bounds_dict = {}, log_file = None):
+      psf_shape = None,init_dict = {}, bounds_dict = {}, log_file = None, q_mode = 'shared', q_smooth_width = None):
         """Initialize a Task instance"""
         self.img  = np.asarray(img)
         self.verbose = verbose
@@ -297,6 +319,9 @@ class Fitter(MultiGaussModel):
 
         if psf_sig is None or psf_a is None:
             if verbose: self.logger.info('No PSF input, running in non-psf mode')
+
+        if q_mode != 'shared' and psf_shape is not None:
+            raise NotImplementedError("variable-q modes are only implemented for circular PSFs")
 
         if weight is None:
             self.weight = np.ones(img.shape)
@@ -329,7 +354,8 @@ class Fitter(MultiGaussModel):
 
         MultiGaussModel.__init__(self,self.img.shape,sig, psf_sig, psf_a, \
           verbose = verbose, sky_model = sky_model,sky_type = sky_type, render_mode = render_mode, \
-          log_weight_scale = log_weight_scale, psf_shape = psf_shape)
+          log_weight_scale = log_weight_scale, psf_shape = psf_shape, q_mode = q_mode,
+          q_smooth_width = q_smooth_width)
 
 
         init_dict = dict_add(init_dict, 'x0',self.x_mid)
@@ -340,8 +366,18 @@ class Fitter(MultiGaussModel):
         init_dict = dict_add(init_dict, 'phi', np.pi/2.)
         bounds_dict = dict_add(bounds_dict, 'phi', [0,np.pi])
 
-        init_dict = dict_add(init_dict,'q', 0.5)
-        bounds_dict = dict_add(bounds_dict, 'q', [0,1.])
+        q_default = init_dict['q'] if 'q' in init_dict else 0.5
+        q_bounds_default = bounds_dict['q'] if 'q' in bounds_dict else [0,1.]
+        q_mid_default = 0.5*(self.logsig.min() + self.logsig.max())
+        q_mid_bounds = [self.logsig.min(), self.logsig.max()]
+
+        for q_name, q_kind in zip(self.q_param_names, self.q_param_kinds):
+            if q_kind == 'axis_ratio':
+                init_dict = dict_add(init_dict, q_name, q_default)
+                bounds_dict = dict_add(bounds_dict, q_name, q_bounds_default)
+            else:
+                init_dict = dict_add(init_dict, q_name, q_mid_default)
+                bounds_dict = dict_add(bounds_dict, q_name, q_mid_bounds)
 
         if sky_model:
             #Try to make educated guesses about sky model
@@ -405,23 +441,28 @@ class Fitter(MultiGaussModel):
             bounds_dict = dict_add(bounds_dict,'a%i'%i,  [init_dict['a_min'], init_dict['a_max'] ])
 
         #Now set initial and boundry values once defaults or inputs have been used
-        self.lb = [bounds_dict['x0'][0], bounds_dict['y0'][0], bounds_dict['q'][0], bounds_dict['phi'][0]]
-        self.ub = [bounds_dict['x0'][1], bounds_dict['y0'][1], bounds_dict['q'][1], bounds_dict['phi'][1]]
+        self.lb = [bounds_dict['x0'][0], bounds_dict['y0'][0]]
+        self.ub = [bounds_dict['x0'][1], bounds_dict['y0'][1]]
+        for key in self.q_param_names:
+            self.lb.append(bounds_dict[key][0])
+            self.ub.append(bounds_dict[key][1])
+        self.lb.append(bounds_dict['phi'][0])
+        self.ub.append(bounds_dict['phi'][1])
 
         self.param_init = np.ones(self.Ndof)
-        self.param_init[0] = init_dict['x0']
-        self.param_init[1] = init_dict['y0']
-        self.param_init[2] = init_dict['q']
-
-        self.param_init[3] = init_dict['phi']
+        self.param_init[self.idx_x0] = init_dict['x0']
+        self.param_init[self.idx_y0] = init_dict['y0']
+        for key, idx in zip(self.q_param_names, range(self.q_slice.start, self.q_slice.stop)):
+            self.param_init[idx] = init_dict[key]
+        self.param_init[self.idx_phi] = init_dict['phi']
 
         for i in range(self.Ndof_gauss):
-            self.param_init[4+i] = init_dict['a%i'%i]
+            self.param_init[self.weight_slice.start + i] = init_dict['a%i'%i]
             self.lb.append( bounds_dict['a%i'%i][0] )
             self.ub.append(bounds_dict['a%i'%i][1] )
 
         for i in range(self.Ndof_sky):
-            self.param_init[4+self.Ndof_gauss+i] = init_dict['sky%i'%i]
+            self.param_init[self.sky_slice.start + i] = init_dict['sky%i'%i]
             self.lb.append(bounds_dict['sky%i'%i][0] )
             self.ub.append(bounds_dict['sky%i'%i][1] )
 
@@ -448,6 +489,10 @@ class Fitter(MultiGaussModel):
         resid = (self.img - model)*np.sqrt(self.weight)
         return resid.flatten()
 
+    def _run_ls_min_once(self, ls_kwargs = {}):
+        """Run a single least-squares solve for the current q parameterization."""
+        return least_squares(self.resid_1d, self.param_init, bounds = self.bnds, **ls_kwargs)
+
     def run_ls_min(self, ls_kwargs = {}):
         """ Function to run a least_squares minimization routine using pre-determined
         inital guesses and bounds.
@@ -466,22 +511,26 @@ class Fitter(MultiGaussModel):
             the best fit model.
 """
         if self.verbose: self.logger.info('Running least squares minimization')
-        min_res = least_squares(self.resid_1d, self.param_init, bounds = self.bnds, **ls_kwargs)
+
+        min_res = self._run_ls_min_once(ls_kwargs = ls_kwargs)
         self.min_res = min_res
         self.min_param = self.min_res.x
+        self.param_init = self.min_param.copy()
+
         if self.verbose: self.logger.info('Finished least squares minimization')
 
         return self.min_param
 
     def set_up_express_run(self, set_params = None):
         """ Function to set up 'express' run using pre-rendered images with a
-        fixed x0,y0, phi and q. Sets class attribute 'express_gauss_arr' which
+        fixed structural parameters. Sets class attribute 'express_gauss_arr' which
         is needed to run dynesty or emcee in express mode
 
         Parameters
         ----------
-        set_params: len(4) array-like, optional
-            Parameters (x0,y0,q,phi) to use to per-render images. If None will
+        set_params: array-like, optional
+            Structural parameters (x0, y0, q parameters, phi) to use to pre-render
+            images. If None will
             call ``run_ls_min()`` or use stored ``min_res`` to find parameters.
 
         Returns
@@ -494,30 +543,34 @@ class Fitter(MultiGaussModel):
         else:
             p_to_use = np.ones(self.Ndof)
 
-        p_to_use[-self.Ndof_sky:] = 0
+        p_to_use[self.sky_slice] = 0
 
         if not set_params is None:
-            p_to_use[0] = set_params[0]
-            p_to_use[1] = set_params[1]
-            p_to_use[2] = set_params[2]
-            p_to_use[3] = set_params[3]
+            if len(set_params) != self.Ndof_shape:
+                raise ValueError("'set_params' must contain the structural parameters only")
+            p_to_use[:self.Ndof_shape] = set_params
 
         else:
             if not hasattr(self, 'min_res'):
                 self.run_ls_min()
 
-            p_to_use[0]= self.min_res.x[0]
-            p_to_use[1] = self.min_res.x[1]
-            p_to_use[2] = self.min_res.x[2]
-            p_to_use[3] = self.min_res.x[3]
+            p_to_use[:self.Ndof_shape] = self.min_res.x[:self.Ndof_shape]
 
-        self.exp_set_params = p_to_use[:4]
+        self.exp_set_params = p_to_use[:self.Ndof_shape]
 
         if self.verbose:
             self.logger.info('Parameters to be set for pre-rendered images:')
-            self.logger.info('\t Galaxy Center: %.2f,%.2f'%(p_to_use[0],p_to_use[1]) )
-            self.logger.info('\t Axis Ratio: %.5f'%p_to_use[2])
-            self.logger.info('\t PA: %.5f'%p_to_use[3])
+            self.logger.info('\t Galaxy Center: %.2f,%.2f'%(p_to_use[self.idx_x0],p_to_use[self.idx_y0]) )
+            if self.q_mode == 'shared':
+                self.logger.info('\t Axis Ratio: %.5f'%p_to_use[self.q_slice][0])
+            elif self.q_mode == 'free':
+                q_str = ', '.join([f'{val:.3f}' for val in p_to_use[self.q_slice]])
+                self.logger.info('\t Axis Ratio per Gaussian: %s', q_str)
+            else:
+                self.logger.info('\t Axis Ratio (inner/outer): %.5f / %.5f', p_to_use[self.q_slice][0], p_to_use[self.q_slice][1])
+                self.logger.info('\t q(log sigma) midpoint: %.5f', p_to_use[self.q_slice][2])
+                self.logger.info('\t q(log sigma) width: %.5f', self.q_smooth_width)
+            self.logger.info('\t PA: %.5f'%p_to_use[self.idx_phi])
 
 
         #### Render images best on best fit structural paramters
@@ -534,11 +587,11 @@ class Fitter(MultiGaussModel):
         means = np.zeros(self.Ndof_gauss)
 
         if hasattr(self,'min_res'):
-            self._exp_pri_locs = self.min_res.x[4:].copy()
+            self._exp_pri_locs = self.min_res.x[self.weight_slice.start:].copy()
 
             jac_cur = self.min_res.jac
             cov = np.linalg.inv(jac_cur.T.dot(jac_cur))
-            sig = np.sqrt(np.diag(cov))[4:]
+            sig = np.sqrt(np.diag(cov))[self.weight_slice.start:]
 
 
             #Set width to reasonable value if really big
@@ -627,20 +680,25 @@ class Fitter(MultiGaussModel):
             array containing distribution of parameters from prior
 """
         x = np.zeros(len(u))
-        x[0] = norm.ppf(u[0], loc = self.param_init[0], scale = 1)
-        x[1] = norm.ppf(u[1], loc = self.param_init[1], scale = 1)
+        x[self.idx_x0] = norm.ppf(u[self.idx_x0], loc = self.param_init[self.idx_x0], scale = 1)
+        x[self.idx_y0] = norm.ppf(u[self.idx_y0], loc = self.param_init[self.idx_y0], scale = 1)
 
-        #For q
+        #For q-like structural parameters
         m, s = 1, 0.25 # mean and standard deviation
-        low, high = 0, 1. # lower and upper bounds
-        low_n, high_n = (low - m) / s, (high - m) / s  # standardize
-        x[2] = truncnorm.ppf(u[2], low_n, high_n, loc=m, scale=s)
+        for idx, q_kind in zip(range(self.q_slice.start, self.q_slice.stop), self.q_param_kinds):
+            if q_kind == 'axis_ratio':
+                low = self.lb[idx]
+                high = self.ub[idx]
+                low_n, high_n = (low - m) / s, (high - m) / s
+                x[idx] = truncnorm.ppf(u[idx], low_n, high_n, loc=m, scale=s)
+            else:
+                x[idx] = u[idx]*(self.ub[idx] - self.lb[idx]) + self.lb[idx]
 
         #Uniform between 0 and pi for phi
-        x[3] = u[3]*np.pi
+        x[self.idx_phi] = u[self.idx_phi]*(self.ub[self.idx_phi] - self.lb[self.idx_phi]) + self.lb[self.idx_phi]
 
         #Uniform for gaussian weights and sky
-        x[4:] = u[4:]*(self.ub[4:] - self.lb[4:]) + self.lb[4:]
+        x[self.weight_slice.start:] = u[self.weight_slice.start:]*(self.ub[self.weight_slice.start:] - self.lb[self.weight_slice.start:]) + self.lb[self.weight_slice.start:]
 
         return x
 
@@ -709,7 +767,7 @@ class Fitter(MultiGaussModel):
             array containing distribution of parameters from prior
 """
         x = np.zeros(len(u))
-        x = u*(self.ub[4:] - self.lb[4:]) + self.lb[4:]
+        x = u*(self.ub[self.weight_slice.start:] - self.lb[self.weight_slice.start:]) + self.lb[self.weight_slice.start:]
         return x
 
 
@@ -738,11 +796,11 @@ class Fitter(MultiGaussModel):
         Returns
         -------
         Posterior: Array
-            posterior distribution derrived. If method is 'express', the first 4 columns,
-            containg x0, y0, PA and q, are all the same and equal to values used to pre-render the images
+            posterior distribution derrived. If method is 'express', the structural
+            parameters are all the same and equal to the values used to pre-render
+            the images
 """
         if self.verbose: self.logger.info('Running dynesty using the %s method'%method)
-
 
         if method == 'full':
             ndim = self.Ndof
@@ -793,7 +851,7 @@ class Fitter(MultiGaussModel):
         if method == 'full':
             self.posterior = np.copy(post_samp)
         else:
-            set_arr = self.exp_set_params[:,np.newaxis] *np.ones((4,post_samp.shape[0] ) )
+            set_arr = self.exp_set_params[:,np.newaxis] *np.ones((self.Ndof_shape,post_samp.shape[0] ) )
             set_arr = np.transpose(set_arr)
             self.posterior = np.hstack([set_arr, post_samp])
         self.post_method = 'dynesty-'+method

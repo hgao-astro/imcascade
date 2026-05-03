@@ -36,7 +36,7 @@ class MultiGaussModel():
 
     def __init__(self, shape, sig, psf_sig, psf_a, verbose = True, \
       sky_model = True,sky_type = 'tilted-plane', render_mode = 'hybrid', log_weight_scale = True, \
-      psf_shape = None):
+      psf_shape = None, q_mode = 'shared', q_smooth_width = None):
         """ Initialize a MultiGaussModel instance"""
         if psf_sig is not None or psf_a is not None:
             self.psf_sig = psf_sig
@@ -73,6 +73,9 @@ class MultiGaussModel():
 
         self.sig = sig
         self.var = sig*sig
+        self.logsig = np.log10(self.sig)
+        self.q_mode = q_mode
+        self.q_smooth_width = q_smooth_width
 
         self.sky_model = sky_model
         self.sky_type = sky_type
@@ -88,8 +91,69 @@ class MultiGaussModel():
             self.Ndof_sky = 0
 
         self.Ndof_gauss = len(self.sig)
+        self._set_param_layout()
 
-        self.Ndof = 4 + self.Ndof_gauss + self.Ndof_sky
+    def _set_param_layout(self):
+        """Set parameter counts and indices used throughout the fitter."""
+        if self.q_mode not in ['shared', 'free', 'smooth']:
+            raise ValueError("'q_mode' must be one of 'shared', 'free', or 'smooth'")
+
+        if self.q_mode == 'shared':
+            self.Ndof_q = 1
+            self.q_param_names = ['q']
+            self.q_param_kinds = ['axis_ratio']
+        elif self.q_mode == 'free':
+            self.Ndof_q = self.Ndof_gauss
+            self.q_param_names = [f'q{i}' for i in range(self.Ndof_gauss)]
+            self.q_param_kinds = ['axis_ratio'] * self.Ndof_gauss
+        else:
+            if np.unique(self.logsig).size < 2:
+                raise ValueError("'smooth' q_mode requires at least two distinct Gaussian component widths")
+            self.Ndof_q = 3
+            self.q_param_names = ['q_in', 'q_out', 'q_logsig_mid']
+            self.q_param_kinds = ['axis_ratio', 'axis_ratio', 'logsig_mid']
+            if self.q_smooth_width is None:
+                self.q_smooth_width = self._default_q_smooth_width()
+
+        self.idx_x0 = 0
+        self.idx_y0 = 1
+        self.q_slice = slice(2, 2 + self.Ndof_q)
+        self.idx_phi = self.q_slice.stop
+        self.weight_slice = slice(self.idx_phi + 1, self.idx_phi + 1 + self.Ndof_gauss)
+        self.sky_slice = slice(self.weight_slice.stop, self.weight_slice.stop + self.Ndof_sky)
+        self.Ndof_shape = self.weight_slice.start
+        self.Ndof = self.Ndof_shape + self.Ndof_gauss + self.Ndof_sky
+
+    def _default_q_smooth_width(self):
+        """Set a default width for smooth q(log sigma) transitions."""
+        if self.logsig.size < 2:
+            return 0.25
+        diffs = np.diff(np.sort(self.logsig))
+        diffs = diffs[diffs > 0]
+        if diffs.size == 0:
+            return 0.25
+        return max(2.0 * np.median(diffs), 0.15)
+
+    def _expand_q_params(self, q_params):
+        """Expand structural q parameters into one axis ratio per Gaussian."""
+        q_params = np.asarray(q_params)
+
+        if self.q_mode == 'shared':
+            q_scalar = float(q_params[0] if q_params.ndim > 0 else q_params)
+            return np.full(self.Ndof_gauss, q_scalar)
+
+        if self.q_mode == 'free':
+            if q_params.size != self.Ndof_gauss:
+                raise ValueError("Free-q models require one q parameter per Gaussian")
+            return q_params.copy()
+
+        if q_params.size != 3:
+            raise ValueError("Smooth-q models require q_in, q_out, and q_logsig_mid")
+
+        q_in, q_out, q_logsig_mid = q_params
+        arg = np.clip((self.logsig - q_logsig_mid)/self.q_smooth_width, -60, 60)
+        q_weight = 1./(1. + np.exp(-arg))
+        return (1. - q_weight)*q_in + q_weight*q_out
 
     def get_gauss_stack(self, x0,y0, q_arr, a_arr,var_arr):
         """ Function used to calculate render model using the 'Gauss' method
@@ -188,31 +252,34 @@ class MultiGaussModel():
         model_image: 2D Array
             Generated model image as the sum of all components plus sky, if included
 """
-        x0= param[0]
-        y0 = param[1]
-        q_in = param[2]
-        phi = param[3]
+        x0 = param[self.idx_x0]
+        y0 = param[self.idx_y0]
+        q_arr = self._expand_q_params(param[self.q_slice])
+        phi = param[self.idx_phi]
 
 
         if self.log_weight_scale:
-            a_in = 10**param[4:4+self.Ndof_gauss]
+            a_in = 10**param[self.weight_slice]
         else:
-            a_in = param[4:4+self.Ndof_gauss]
+            a_in = param[self.weight_slice]
 
         if not self.has_psf:
             final_var = np.copy(self.var)
-            final_q = np.array([q_in]*len(final_var))
+            final_q = np.copy(q_arr)
             final_a = a_in
             final_phi = phi
 
         else:
             if self.psf_shape == None:
-                final_var = (self.var + self.psf_var[:,None]).ravel()
-                final_q = np.sqrt( (self.var*q_in*q_in+ self.psf_var[:,None]).ravel() / (final_var) )
-                final_a = (a_in*self.psf_a[:,None]).ravel()
+                final_var_grid = self.var[None,:] + self.psf_var[:,None]
+                final_var = final_var_grid.ravel()
+                final_q = np.sqrt((self.var[None,:]*q_arr[None,:]*q_arr[None,:] + self.psf_var[:,None]) / final_var_grid).ravel()
+                final_a = (a_in[None,:]*self.psf_a[:,None]).ravel()
                 final_phi = phi
             else:
-                final_var, final_phi, final_q = get_ellip_conv_params(self.var, q_in, phi, self.psf_var,self.psf_shape['q'],self.psf_shape['phi'])
+                if self.q_mode != 'shared':
+                    raise NotImplementedError("variable-q modes are only implemented for circular PSFs")
+                final_var, final_phi, final_q = get_ellip_conv_params(self.var, q_arr[0], phi, self.psf_var,self.psf_shape['q'],self.psf_shape['phi'])
                 final_a = (a_in*self.psf_a[:,None]).ravel()
 
         ## Render unrotated stack of components
@@ -248,7 +315,7 @@ class MultiGaussModel():
         if not self.sky_model:
             return model_im
         else:
-            return model_im + self.get_sky_model(param[-self.Ndof_sky:])
+            return model_im + self.get_sky_model(param[self.sky_slice])
 
     def get_sky_model_flat(self,args):
         """ Function used to calculate flat sky model

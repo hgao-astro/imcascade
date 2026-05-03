@@ -59,26 +59,82 @@ class ImcascadeResults():
         if 'posterier'in dict_obj.keys():
             setattr(self, 'posterior', dict_obj['posterier'] )
 
+        if not hasattr(self, 'q_mode'):
+            self.q_mode = 'shared'
+        if self.q_mode not in ['shared', 'free', 'smooth']:
+            raise ValueError("'q_mode' must be one of 'shared', 'free', or 'smooth'")
+        if not hasattr(self, 'Ndof_q'):
+            if self.q_mode == 'shared':
+                self.Ndof_q = 1
+            elif self.q_mode == 'free':
+                self.Ndof_q = self.Ndof_gauss
+            else:
+                self.Ndof_q = 3
+        if not hasattr(self, 'q_smooth_width'):
+            self.q_smooth_width = self._default_q_smooth_width()
+
+        self.q_slice = slice(2, 2 + self.Ndof_q)
+        self.idx_phi = self.q_slice.stop
+        self.weight_start = self.idx_phi + 1
+
         if hasattr(self, 'posterior'):
             self.x0 = self.posterior[::int(thin_posterior),0]
             self.y0 = self.posterior[::int(thin_posterior),1]
-            self.q = self.posterior[::int(thin_posterior),2]
-            self.pa = self.posterior[::int(thin_posterior),3]
-            self.weights = self.posterior[::int(thin_posterior),4:4+self.Ndof_gauss]
+            q_raw = self.posterior[::int(thin_posterior),self.q_slice]
+            if self.q_mode == 'shared':
+                q_raw = q_raw[:,0]
+            self.q_params = q_raw
+            self.q = self._expand_q_values(q_raw)
+            self.pa = self.posterior[::int(thin_posterior),self.idx_phi]
+            self.weights = self.posterior[::int(thin_posterior),self.weight_start:self.weight_start+self.Ndof_gauss]
 
-            if self.sky_model: self.sky_params = self.posterior[::int(thin_posterior),4+self.Ndof_gauss:]
+            if self.sky_model: self.sky_params = self.posterior[::int(thin_posterior),self.weight_start+self.Ndof_gauss:]
 
         elif hasattr(self, 'min_param'):
             self.x0 = self.min_param[0]
             self.y0 = self.min_param[1]
-            self.q = self.min_param[2]
-            self.pa = self.min_param[3]
-            self.weights = self.min_param[4:4+self.Ndof_gauss]
-            if self.sky_model: self.sky_params = self.min_param[4+self.Ndof_gauss:]
+            q_raw = self.min_param[self.q_slice]
+            if self.q_mode == 'shared':
+                q_raw = q_raw[0]
+            self.q_params = q_raw
+            self.q = self._expand_q_values(q_raw)
+            self.pa = self.min_param[self.idx_phi]
+            self.weights = self.min_param[self.weight_start:self.weight_start+self.Ndof_gauss]
+            if self.sky_model: self.sky_params = self.min_param[self.weight_start+self.Ndof_gauss:]
 
         #Account for if weights are in log_scale
         if self.log_weight_scale:
             self.weights = 10**self.weights
+
+    def _expand_q_values(self, q_values):
+        """Expand saved q parameters into one axis ratio per Gaussian when needed."""
+        if self.q_mode == 'shared':
+            return q_values
+
+        q_values = np.asarray(q_values)
+        if self.q_mode == 'free':
+            return q_values
+
+        if q_values.ndim == 1:
+            q_in, q_out, q_logsig_mid = q_values
+            arg = np.clip((np.log10(self.sig) - q_logsig_mid)/self.q_smooth_width, -60, 60)
+            q_weight = 1./(1. + np.exp(-arg))
+            return (1. - q_weight)*q_in + q_weight*q_out
+
+        arg = np.clip((np.log10(self.sig)[np.newaxis,:] - q_values[:,2][:,np.newaxis])/self.q_smooth_width, -60, 60)
+        q_weight = 1./(1. + np.exp(-arg))
+        return (1. - q_weight)*q_values[:,0][:,np.newaxis] + q_weight*q_values[:,1][:,np.newaxis]
+
+    def _default_q_smooth_width(self):
+        """Set a default width for smooth q(log sigma) transitions."""
+        if len(self.sig) < 2:
+            return 0.25
+        logsig = np.log10(self.sig)
+        diffs = np.diff(np.sort(logsig))
+        diffs = diffs[diffs > 0]
+        if diffs.size == 0:
+            return 0.25
+        return max(2.0 * np.median(diffs), 0.15)
 
     def calc_flux(self, cutoff = None):
         """Calculate flux of given results
@@ -285,12 +341,19 @@ class ImcascadeResults():
         if type(r) == float:
             r = np.array([r,])
 
-        if np.isscalar(self.q):
-            q_use = np.array([ self.q, ])
-        else:
-            q_use = np.copy(self.q)
+        q_use = np.asarray(self.q)
 
-        prof_all = self.weights/(2*np.pi*q_use[:,np.newaxis]*self.sig**2) * np.exp(-r[:,np.newaxis,np.newaxis]**2/ (2*self.sig**2))
+        if self.weights.ndim == 1:
+            if q_use.ndim == 0:
+                q_use = np.full(self.Ndof_gauss, q_use)
+            prof_all = self.weights[np.newaxis,:]/(2*np.pi*q_use[np.newaxis,:]*self.sig[np.newaxis,:]**2)
+            prof_all = prof_all * np.exp(-r[:,np.newaxis]**2/ (2*self.sig[np.newaxis,:]**2))
+        else:
+            if q_use.ndim == 1:
+                q_use = q_use[:,np.newaxis]
+            prof_all = self.weights[np.newaxis,:,:]/(2*np.pi*q_use[np.newaxis,:,:]*self.sig[np.newaxis,np.newaxis,:]**2)
+            prof_all = prof_all * np.exp(-r[:,np.newaxis,np.newaxis]**2/ (2*self.sig[np.newaxis,np.newaxis,:]**2))
+
         prof_all = prof_all.squeeze()
 
         if return_ind:
@@ -324,23 +387,32 @@ class ImcascadeResults():
         if type(r) == float:
             r = np.array([r,])
 
-        if np.isscalar(self.q):
-            q_use = np.array([ self.q, ])
-        else:
-            q_use = np.copy(self.q)
+        q_use = np.asarray(self.q)
 
-        final_var = (self.sig**2 + self.psf_sig[:,None]**2).ravel()
-        final_q = np.sqrt( (self.sig**2*q_use*q_use + self.psf_sig[:,None]**2).ravel() / final_var )
-        
-        # Handle both 1D and 2D weights
         if self.weights.ndim == 1:
-            final_a = (self.weights[None,:] * self.psf_a[:,None]).ravel()
+            if q_use.ndim == 0:
+                q_use = np.full(self.Ndof_gauss, q_use)
+            final_var_grid = self.sig[np.newaxis,:]**2 + self.psf_sig[:,None]**2
+            final_var = final_var_grid.ravel()
+            final_q = np.sqrt((self.sig[np.newaxis,:]**2*q_use[np.newaxis,:]**2 + self.psf_sig[:,None]**2) / final_var_grid).ravel()
+            final_a = (self.weights[np.newaxis,:] * self.psf_a[:,None]).ravel()
+            prof_all = final_a[np.newaxis,:]/(2*np.pi*final_q[np.newaxis,:]*final_var[np.newaxis,:])
+            prof_all = prof_all * np.exp(-r[:,np.newaxis]**2/ (2*final_var[np.newaxis,:]))
         else:
-            final_a = (self.weights[None,:,:] * self.psf_a[:,None,None])
-            final_a = np.moveaxis(final_a,0,-1)
-            final_a = final_a.reshape(self.weights.shape[0], self.weights.shape[1]*len(self.psf_a), order = 'F')
+            if q_use.ndim == 1:
+                q_use = q_use[:,np.newaxis]
+            final_var = self.sig[np.newaxis,np.newaxis,:]**2 + self.psf_sig[np.newaxis,:,np.newaxis]**2
+            final_var = np.broadcast_to(final_var, (self.weights.shape[0], len(self.psf_sig), self.Ndof_gauss))
+            final_q = np.sqrt((self.sig[np.newaxis,np.newaxis,:]**2*q_use[:,np.newaxis,:]**2 + self.psf_sig[np.newaxis,:,np.newaxis]**2) / final_var)
+            final_a = self.weights[:,np.newaxis,:] * self.psf_a[np.newaxis,:,np.newaxis]
 
-        prof_all = final_a/(2*np.pi*final_q*final_var) * np.exp(-r[:,np.newaxis,np.newaxis]**2/ (2*final_var))
+            final_var = final_var.reshape(self.weights.shape[0], -1)
+            final_q = final_q.reshape(self.weights.shape[0], -1)
+            final_a = final_a.reshape(self.weights.shape[0], -1)
+
+            prof_all = final_a[np.newaxis,:,:]/(2*np.pi*final_q[np.newaxis,:,:]*final_var[np.newaxis,:,:])
+            prof_all = prof_all * np.exp(-r[:,np.newaxis,np.newaxis]**2/ (2*final_var[np.newaxis,:,:]))
+
         prof_all = prof_all.squeeze()
 
         if return_ind:
@@ -416,23 +488,18 @@ class ImcascadeResults():
         if type(r) == float:
             r = np.array([r,])
 
-        if np.isscalar(self.q):
-            q_use = np.array([ self.q, ])
-        else:
-            q_use = np.copy(self.q)
+        final_var_grid = self.sig[np.newaxis,:]**2 + self.psf_sig[:,None]**2
 
-        final_var = (self.sig**2 + self.psf_sig[:,None]**2).ravel()
-        final_q = np.sqrt( (self.sig**2*q_use*q_use + self.psf_sig[:,None]**2).ravel() / final_var )
-        
-        # Handle both 1D and 2D weights
         if self.weights.ndim == 1:
+            final_var = final_var_grid.ravel()
             final_a = (self.weights[None,:] * self.psf_a[:,None]).ravel()
+            cog_all = final_a*(1 - np.exp(-r[:,np.newaxis]**2/ (2*final_var[np.newaxis,:]) ) )
         else:
-            final_a = (self.weights[None,:,:] * self.psf_a[:,None,None])
-            final_a = np.moveaxis(final_a,0,-1)
-            final_a = final_a.reshape(self.weights.shape[0], self.weights.shape[1]*len(self.psf_a), order = 'F')
+            final_var = np.broadcast_to(final_var_grid[np.newaxis,:,:], (self.weights.shape[0], len(self.psf_sig), self.Ndof_gauss))
+            final_var = final_var.reshape(self.weights.shape[0], -1)
+            final_a = (self.weights[:,np.newaxis,:] * self.psf_a[np.newaxis,:,np.newaxis]).reshape(self.weights.shape[0], -1)
+            cog_all = final_a[np.newaxis,:,:]*(1 - np.exp(-r[:,np.newaxis,np.newaxis]**2/ (2*final_var[np.newaxis,:,:]) ) )
 
-        cog_all = final_a*(1 - np.exp(-r[:,np.newaxis,np.newaxis]**2/ (2*final_var) ) )
         cog_all = cog_all.squeeze()
 
         if return_ind:
@@ -670,8 +737,8 @@ class ImcascadeResults():
 
         param_no_sky = np.copy(self.min_param)
         if fitter.sky_model:
-            param_no_sky[-3:] = 0
-            best_fit_sky = fitter.get_sky_model(self.min_param[-3:])
+            param_no_sky[fitter.sky_slice] = 0
+            best_fit_sky = fitter.get_sky_model(self.min_param[fitter.sky_slice])
         else:
             best_fit_sky = np.zeros(shape= fitter.img.shape)
         img = np.ma.masked_array(fitter.img, mask = fitter.mask)
@@ -729,7 +796,14 @@ class ImcascadeResults():
         ax7.axis ('off')
         ax8.axis('off')
 
-        ax7_str = f'Flux = {self.calc_flux():.2f} \nr_eff = {self.calc_r50():.2f} pixels\nq = {self.q:.2f}\nPA ={self.pa:.2f} rad'
+        if self.q_mode == 'shared':
+            q_str = f'q = {np.asarray(self.q_params).item():.2f}'
+        elif self.q_mode == 'free':
+            q_str = 'q_i = ' + ', '.join([f'{val:.2f}' for val in np.asarray(self.q_params)])
+        else:
+            q_str = f'q_in/out = {self.q_params[0]:.2f} / {self.q_params[1]:.2f}\nlogsig_mid = {self.q_params[2]:.2f}'
+
+        ax7_str = f'Flux = {self.calc_flux():.2f} \nr_eff = {self.calc_r50():.2f} pixels\n{q_str}\nPA ={self.pa:.2f} rad'
         ax7.text(0.01,0.99,ax7_str, transform = ax7.transAxes, fontsize = 16, ha = 'left', va= 'top')
 
         ax8_str = f'# of components = {fitter.Ndof_gauss:d}\nPSF? - {fitter.has_psf}\nSky? - {fitter.sky_model}'

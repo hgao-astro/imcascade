@@ -5,7 +5,8 @@ from astropy.convolution import convolve, Gaussian2DKernel
 
 vars_to_use = ['img', 'weight', 'mask', 'sig', 'Ndof', 'Ndof_sky', 'Ndof_gauss',
  'has_psf', 'psf_a','psf_sig','psf_shape','log_weight_scale','min_param','sky_model',
- 'posterior', 'post_method','log_file', 'logz','logz_err']
+ 'posterior', 'post_method','log_file', 'logz','logz_err', 'q_mode', 'Ndof_q',
+ 'q_smooth_width']
 
 def guess_weights(sig, re, flux):
     """ Method to guess the weights of gaussian componenets given an re and flux.
