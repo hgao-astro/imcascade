@@ -238,6 +238,26 @@ class MultiGaussModel():
 
         return _get_hybrid_stack(x0, y0,final_q, final_a, final_var, im_args)
 
+    def get_direct_stack(self, x0, y0, final_q, final_a, final_var, final_phi):
+        """Render Gaussian components directly in rotated coordinates."""
+        phi_arr = np.asarray(final_phi)
+        if phi_arr.ndim == 0:
+            phi_arr = np.full(len(final_a), float(phi_arr))
+
+        if self.render_mode == 'gauss':
+            render_code = 0
+        elif self.render_mode == 'erf':
+            render_code = 1
+        elif self.render_mode == 'hybrid':
+            render_code = 2
+        else:
+            raise ValueError("'render_mode' must be one of 'gauss', 'erf', or 'hybrid'")
+
+        im_args = (self.X_lg, self.Y_lg, self._lg_fac_x, self._lg_fac_y, self.shape)
+        return _get_direct_stack(
+            x0, y0, final_q, final_a, final_var, phi_arr, im_args, render_code
+        )
+
     def make_model(self,param,return_stack = False):
         """ Function to generate model image based on given paramters array.
         This version assumaes the gaussian weights are given in linear scale
@@ -282,34 +302,17 @@ class MultiGaussModel():
                 final_var, final_phi, final_q = get_ellip_conv_params(self.var, q_arr[0], phi, self.psf_var,self.psf_shape['q'],self.psf_shape['phi'])
                 final_a = (a_in*self.psf_a[:,None]).ravel()
 
-        ## Render unrotated stack of components
-        if self.render_mode == 'hybrid':
-            unrot_stack = self.get_hybrid_stack(x0, y0,final_q, final_a, final_var)
-        elif self.render_mode == 'erf':
-            unrot_stack = self.get_erf_stack(x0, y0,final_q, final_a, final_var)
-        elif self.render_mode == 'gauss':
-            unrot_stack = self.get_gauss_stack(x0,y0, final_q, final_a, final_var)
+        stack_lg = self.get_direct_stack(x0, y0, final_q, final_a, final_var, final_phi)
+        stack = stack_lg[
+            self._lg_fac_x:self._lg_fac_x + self.shape[0],
+            self._lg_fac_y:self._lg_fac_y + self.shape[1],
+            :,
+        ]
 
-        #If circular PSF, sum to create img then rotate
-        if self.psf_shape == None:
-            if return_stack:
-                stack = np.array([rot_im(unrot_stack[:,:,i], final_phi, x0+self._lg_fac_x,y0+self._lg_fac_y) for i in range(len(final_a))])
-                stack =  np.moveaxis(stack,0,-1)
-                return stack[self._lg_fac_x:self._lg_fac_x + self.shape[0], self._lg_fac_y:self._lg_fac_y + self.shape[1], :]
+        if return_stack:
+            return stack
 
-            unrot_im_lg = unrot_stack.sum(axis = -1)
-            im_lg = rot_im(unrot_im_lg, final_phi, x0+self._lg_fac_x,y0+self._lg_fac_y)
-
-        #Else rotate each component indvidually, much slower so not advised unless neccesarry
-        else:
-            stack = np.array([rot_im(unrot_stack[:,:,i], final_phi[i], x0 + self._lg_fac_x,y0 + self._lg_fac_y) for i in range(len(final_phi))])
-            stack = np.moveaxis(stack,0,-1)
-            if return_stack:
-                return stack[self._lg_fac_x:self._lg_fac_x + self.shape[0], self._lg_fac_y:self._lg_fac_y + self.shape[1], :]
-
-            im_lg = stack.sum(axis = -1)
-
-        model_im = im_lg[self._lg_fac_x:self._lg_fac_x + self.shape[0], self._lg_fac_y:self._lg_fac_y + self.shape[1]]
+        model_im = stack.sum(axis=-1)
 
 
         if not self.sky_model:
@@ -514,5 +517,113 @@ def _get_hybrid_stack(x0, y0,final_q, final_a, final_var, im_args):
                     c_x = 1./(np.sqrt(2*var))
                     c_y = 1./(np.sqrt(2*var)*q)
                     stack_full[i,j,k] = a/4 *( ( _erf_approx(c_x*(X_use[i,j]-0.5)) - _erf_approx(c_x*(X_use[i,j]+0.5)) )* ( _erf_approx(c_y*(Y_use[i,j] -0.5)) - _erf_approx(c_y*(Y_use[i,j]+0.5)) ) )
+
+    return stack_full
+
+
+@njit
+def _integrated_axis_pixel(x_rel, y_rel, q, a, var, axis_mode):
+    if axis_mode == 1:
+        c_x = 1.0 / np.sqrt(2.0 * var)
+        c_y = 1.0 / (np.sqrt(2.0 * var) * q)
+    else:
+        c_x = 1.0 / (np.sqrt(2.0 * var) * q)
+        c_y = 1.0 / np.sqrt(2.0 * var)
+
+    return (
+        a
+        / 4.0
+        * (
+            _erf_approx(c_x * (x_rel - 0.5))
+            - _erf_approx(c_x * (x_rel + 0.5))
+        )
+        * (
+            _erf_approx(c_y * (y_rel - 0.5))
+            - _erf_approx(c_y * (y_rel + 0.5))
+        )
+    )
+
+
+@njit
+def _integrated_rotated_pixel(x_rel, y_rel, cos_phi, sin_phi, q, a, var):
+    points = (
+        -0.4530899229693320,
+        -0.2692346550528415,
+        0.0,
+        0.2692346550528415,
+        0.4530899229693320,
+    )
+    weights = (
+        0.1184634425280945,
+        0.2393143352496832,
+        0.2844444444444444,
+        0.2393143352496832,
+        0.1184634425280945,
+    )
+    norm = a / (2.0 * np.pi * var * q)
+    inv_q2 = 1.0 / (q * q)
+    total = 0.0
+
+    for ii in range(5):
+        dx = points[ii]
+        wx = weights[ii]
+        for jj in range(5):
+            dy = points[jj]
+            x_use = x_rel + dx
+            y_use = y_rel + dy
+            x_major = x_use * cos_phi + y_use * sin_phi
+            y_minor = -x_use * sin_phi + y_use * cos_phi
+            r2 = x_major * x_major + y_minor * y_minor * inv_q2
+            total += wx * weights[jj] * norm * np.exp(-0.5 * r2 / var)
+
+    return total
+
+
+@njit
+def _get_direct_stack(x0, y0, final_q, final_a, final_var, final_phi, im_args, render_code):
+    """Render Gaussian components directly, without image rotation/interpolation."""
+    X_lg, Y_lg, _lg_fac_x, _lg_fac_y, shape = im_args
+    X_use = X_lg - (x0 + _lg_fac_x)
+    Y_use = Y_lg - (y0 + _lg_fac_y)
+    stack_full = np.zeros((X_use.shape[0], X_use.shape[1], len(final_q)))
+    num_g = final_q.shape[0]
+
+    for k in range(num_g):
+        q, a, var, phi = final_q[k], final_a[k], final_var[k], final_phi[k]
+        cos_phi = np.cos(phi)
+        sin_phi = np.sin(phi)
+        inv_q2 = 1.0 / (q * q)
+        use_gauss = render_code == 0 or (render_code == 2 and var * q * q > 25.0)
+        use_truncation = render_code == 2
+        axis_mode = 0
+        if np.abs(sin_phi) < 1.0e-12:
+            axis_mode = 1
+        elif np.abs(cos_phi) < 1.0e-12:
+            axis_mode = 2
+
+        for i in range(X_use.shape[0]):
+            for j in range(X_use.shape[1]):
+                x_rel = X_use[i, j]
+                y_rel = Y_use[i, j]
+                x_major = x_rel * cos_phi + y_rel * sin_phi
+                y_minor = -x_rel * sin_phi + y_rel * cos_phi
+                r2 = x_major * x_major + y_minor * y_minor * inv_q2
+
+                if use_truncation and r2 / var > 25.0:
+                    continue
+                elif use_gauss:
+                    stack_full[i, j, k] = (
+                        a
+                        / (2.0 * np.pi * var * q)
+                        * np.exp(-0.5 * r2 / var)
+                    )
+                elif axis_mode != 0:
+                    stack_full[i, j, k] = _integrated_axis_pixel(
+                        x_rel, y_rel, q, a, var, axis_mode
+                    )
+                else:
+                    stack_full[i, j, k] = _integrated_rotated_pixel(
+                        x_rel, y_rel, cos_phi, sin_phi, q, a, var
+                    )
 
     return stack_full
